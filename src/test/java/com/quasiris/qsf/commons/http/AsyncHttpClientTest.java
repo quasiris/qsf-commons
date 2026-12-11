@@ -2,13 +2,20 @@ package com.quasiris.qsf.commons.http;
 
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hc.client5.http.async.methods.SimpleHttpResponse;
+import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
+import org.apache.hc.core5.http.ConnectionClosedException;
+import org.apache.hc.core5.http.HttpRequest;
+import org.apache.hc.core5.http.Method;
+import org.apache.hc.core5.http.RequestNotExecutedException;
+import org.apache.hc.core5.http.message.BasicHttpRequest;
 import org.apache.hc.core5.io.CloseMode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -22,6 +29,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -56,6 +64,10 @@ class AsyncHttpClientTest {
             exchange.close();
         });
         server.createContext("/error-no-body", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            // the JDK's built-in server closes the connection after this response on some Java versions
+            // (seen on 11) and keeps it open on others (17, 21): say so explicitly, so the client does not reuse it
+            exchange.getResponseHeaders().add("Connection", "close");
             exchange.sendResponseHeaders(500, -1);
             exchange.close();
         });
@@ -137,6 +149,19 @@ class AsyncHttpClientTest {
         AsyncHttpClient client = new AsyncHttpClient(own, 4000L);
         client.postAsyncWithoutResponse(baseUrl + "/ok", null);
         assertThrows(ExecutionException.class, () -> client.execute(baseUrl + "/ok", null).get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void notExecutedPostIsRetriedOnce() {
+        AsyncHttpClient.NotExecutedRetryStrategy strategy = new AsyncHttpClient.NotExecutedRetryStrategy();
+        HttpRequest post = new BasicHttpRequest(Method.POST, "/ok");
+        HttpClientContext context = HttpClientContext.create();
+
+        assertTrue(strategy.retryRequest(post, new RequestNotExecutedException(), 1, context));
+        assertFalse(strategy.retryRequest(post, new RequestNotExecutedException(), 2, context));
+        // the request may have reached the server: a POST must not be sent twice
+        assertFalse(strategy.retryRequest(post, new ConnectionClosedException(), 1, context));
+        assertFalse(strategy.retryRequest(post, new IOException("reset"), 1, context));
     }
 
     private static int countHttpClientThreads() {

@@ -8,6 +8,7 @@ import org.apache.hc.client5.http.async.methods.SimpleRequestBuilder;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.config.TlsConfig;
+import org.apache.hc.client5.http.impl.DefaultHttpRequestRetryStrategy;
 import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
@@ -15,6 +16,9 @@ import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBu
 import org.apache.hc.core5.concurrent.FutureCallback;
 import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.Header;
+import org.apache.hc.core5.http.HttpRequest;
+import org.apache.hc.core5.http.RequestNotExecutedException;
+import org.apache.hc.core5.http.protocol.HttpContext;
 import org.apache.hc.core5.http2.HttpVersionPolicy;
 import org.apache.hc.core5.io.CloseMode;
 import org.apache.hc.core5.reactor.IOReactorStatus;
@@ -23,6 +27,7 @@ import org.apache.hc.core5.util.Timeout;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 
@@ -194,9 +199,29 @@ public class AsyncHttpClient {
                 .setDefaultRequestConfig(buildRequestConfig(null))
                 // the client is shared by unrelated callers: never carry cookies from one request to another
                 .disableCookieManagement()
+                .setRetryStrategy(new NotExecutedRetryStrategy())
                 .evictExpiredConnections()
                 .evictIdleConnections(EVICT_IDLE_AFTER)
                 .build();
+    }
+
+    /**
+     * A pooled keep-alive connection can be closed by the server at the moment it is reused. The request then
+     * fails with {@link RequestNotExecutedException}, which guarantees that nothing reached the server. Such a
+     * request is retried once, also for non-idempotent methods like POST. Every other case keeps the default
+     * behaviour: one retry, and only for idempotent methods.
+     */
+    static class NotExecutedRetryStrategy extends DefaultHttpRequestRetryStrategy {
+
+        private static final int MAX_NOT_EXECUTED_RETRIES = 1;
+
+        @Override
+        public boolean retryRequest(HttpRequest request, IOException exception, int execCount, HttpContext context) {
+            if (exception instanceof RequestNotExecutedException) {
+                return execCount <= MAX_NOT_EXECUTED_RETRIES;
+            }
+            return super.retryRequest(request, exception, execCount, context);
+        }
     }
 
     private static void registerShutdownHook() {
